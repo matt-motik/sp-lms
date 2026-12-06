@@ -13,57 +13,7 @@ env:
   RELEASE: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
 
 jobs:
-  test:
-    runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:18
-        env:
-          POSTGRES_DB: sp_lms
-          POSTGRES_USER: sp_lms
-          POSTGRES_PASSWORD: sp_lms
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U sp_lms -d sp_lms"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      redis:
-        image: redis:8
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-    env:
-      # Тестовые значения: настоящие секреты тестам не нужны
-      SECRET_KEY: test-secret-key
-      DEBUG: "False"
-      DB_NAME: sp_lms
-      DB_USER: sp_lms
-      DB_PASSWORD: sp_lms
-      DB_HOST: localhost
-      DB_PORT: "5432"
-      CELERY_BROKER_URL: redis://localhost:6379/0
-      CELERY_RESULT_BACKEND: redis://localhost:6379/0
-    steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.4.2
-        with:
-          python-version: "3.14"
-          enable-cache: true
-      - name: Установка зависимостей
-        run: uv sync --locked
-      - name: Проверка, что миграции не забыты
-        run: uv run python manage.py makemigrations --check --dry-run
-      - name: Тесты
-        run: uv run python manage.py test
-
   lint:
-    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -80,8 +30,50 @@ jobs:
       - name: Mypy
         run: uv run mypy config lms users
 
-  build:
+  test:
     needs: lint
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: sp_lms
+          POSTGRES_USER: sp_lms
+          POSTGRES_PASSWORD: sp_lms
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U sp_lms -d sp_lms"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # Тестовые значения: настоящие секреты тестам не нужны
+      SECRET_KEY: test-secret-key
+      DEBUG: "False"
+      DB_NAME: sp_lms
+      DB_USER: sp_lms
+      DB_PASSWORD: sp_lms
+      DB_HOST: localhost
+      DB_PORT: "5432"
+      # Задачи Celery в тестах подменяются, Redis не нужен, но settings.py требует адрес брокера
+      CELERY_BROKER_URL: redis://localhost:6379/0
+      CELERY_RESULT_BACKEND: redis://localhost:6379/0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.14"
+          enable-cache: true
+      - name: Установка зависимостей
+        run: uv sync --locked
+      - name: Проверка, что миграции не забыты
+        run: uv run python manage.py makemigrations --check --dry-run
+      - name: Тесты
+        run: uv run python manage.py test
+
+  build:
+    needs: test
     runs-on: ubuntu-latest
     permissions:
       contents: read
