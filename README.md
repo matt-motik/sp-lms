@@ -84,7 +84,7 @@
 ```bash
 git clone https://github.com/matt-motik/sp-lms.git
 cd sp-lms
-cp .env.example .env
+cp .env.template .env
 ```
 
 Заполните `.env` (см. [Конфигурация](#конфигурация)), затем выберите способ запуска.
@@ -180,10 +180,10 @@ uv run python manage.py loaddata groups payments courses
 
 ### Переменные окружения
 
-Скопируйте `.env.example` в `.env` и заполните:
+Скопируйте `.env.template` в `.env` и заполните:
 
 ```bash
-cp .env.example .env
+cp .env.template .env
 ```
 
 | Переменная | Описание | По умолчанию |
@@ -191,6 +191,7 @@ cp .env.example .env
 | **SECRET_KEY** | Секретный ключ Django | - |
 | **DEBUG** | Режим отладки | False |
 | **ALLOWED_HOSTS** | Разрешённые хосты | localhost,127.0.0.1 |
+| **CSRF_TRUSTED_ORIGINS** | Адреса со схемой, с которых разрешены POST-запросы (вход в админку): `http://<IP-сервера>` | - |
 | **DB_NAME** | Имя базы данных PostgreSQL | - |
 | **DB_USER** | Пользователь PostgreSQL | - |
 | **DB_PASSWORD** | Пароль PostgreSQL | - |
