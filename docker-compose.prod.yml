@@ -1,0 +1,38 @@
+# Продакшен-дополнение к docker-compose.yml:
+# docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+
+x-app: &app
+  # Образ собирает GitHub Actions, сервер его только скачивает
+  image: ghcr.io/matt-motik/sp-lms:latest
+  volumes:
+    # Папки на хосте: статику и медиа раздаёт Nginx напрямую
+    - ./staticfiles:/app/staticfiles
+    - ./media:/app/media
+
+services:
+  db:
+    mem_limit: 512m
+
+  redis:
+    command: redis-server --appendonly yes --maxmemory 64mb
+    mem_limit: 128m
+
+  migrate:
+    <<: *app
+    command: sh -c "python manage.py migrate --noinput && python manage.py collectstatic --noinput"
+
+  web:
+    <<: *app
+    # 3 воркера вместо формулы 2 × CPU + 1: на 2 ГБ памяти рядом работают Postgres, Redis и Celery
+    command: gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3
+    mem_limit: 512m
+
+  celery:
+    <<: *app
+    # По умолчанию Celery запускает по процессу на каждое ядро — фиксируем явно
+    command: celery -A config worker -l info --concurrency 2
+    mem_limit: 384m
+
+  celery-beat:
+    <<: *app
+    mem_limit: 128m
