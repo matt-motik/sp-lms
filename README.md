@@ -39,6 +39,8 @@
 - **Блокировка неактивных пользователей**: периодическая задача celery-beat блокирует тех, кто не заходил больше месяца (`users/tasks.py`)
 - **Админ-панель** для курсов, уроков, подписок, пользователей и платежей
 - **Docker Compose**: web, PostgreSQL, Redis, Celery worker и celery-beat запускаются одной командой
+- **Деплой на сервер**: Nginx на хосте, Gunicorn и остальные сервисы в Docker, лимиты памяти, автоперезапуск
+- **CI/CD на GitHub Actions**: линт → тесты → сборка образа → деплой по SSH, секреты в GitHub Secrets
 
 ## 📋 Содержание
 
@@ -46,6 +48,10 @@
 - [Установка](#установка)
 - [Конфигурация](#конфигурация)
   - [Безопасность и секреты](#секреты)
+- [Деплой на сервер](#деплой)
+  - [Подготовка сервера](#подготовка-сервера)
+  - [CI/CD на GitHub Actions](#ci-cd)
+  - [Обслуживание сервера](#обслуживание)
 - [Использование](#использование)
 - [Разработка](#разработка)
   - [Структура проекта](#структура-проекта)
@@ -72,6 +78,9 @@
 | **Изображения** | Pillow |
 | **Управление зависимостями** | uv |
 | **Контейнеризация** | Docker, Docker Compose |
+| **WSGI-сервер** | Gunicorn |
+| **Веб-сервер** | Nginx |
+| **CI/CD** | GitHub Actions, GitHub Container Registry |
 | **Линтинг** | Ruff |
 | **Типизация** | MyPy |
 | **Pre-commit** | pre-commit |
@@ -84,7 +93,7 @@
 ```bash
 git clone https://github.com/matt-motik/sp-lms.git
 cd sp-lms
-cp .env.example .env
+cp .env.template .env
 ```
 
 Заполните `.env` (см. [Конфигурация](#конфигурация)), затем выберите способ запуска.
@@ -128,6 +137,8 @@ docker system df                                       # сколько мест
 ```
 
 После изменения кода или зависимостей образ пересобирается: `docker compose up -d --build`.
+
+На сервере `web` работает через Gunicorn за Nginx, см. [Деплой на сервер](#деплой).
 
 ### 💻 Локальный запуск без Docker
 
@@ -180,10 +191,10 @@ uv run python manage.py loaddata groups payments courses
 
 ### Переменные окружения
 
-Скопируйте `.env.example` в `.env` и заполните:
+Скопируйте `.env.template` в `.env` и заполните:
 
 ```bash
-cp .env.example .env
+cp .env.template .env
 ```
 
 | Переменная | Описание | По умолчанию |
@@ -191,6 +202,7 @@ cp .env.example .env
 | **SECRET_KEY** | Секретный ключ Django | - |
 | **DEBUG** | Режим отладки | False |
 | **ALLOWED_HOSTS** | Разрешённые хосты | localhost,127.0.0.1 |
+| **CSRF_TRUSTED_ORIGINS** | Адреса со схемой, с которых разрешены POST-запросы (вход в админку): `http://<IP-сервера>` | - |
 | **DB_NAME** | Имя базы данных PostgreSQL | - |
 | **DB_USER** | Пользователь PostgreSQL | - |
 | **DB_PASSWORD** | Пароль PostgreSQL | - |
@@ -220,8 +232,207 @@ cp .env.example .env
 - `.env` в `.gitignore` и `.dockerignore`: не попадает ни в репозиторий, ни в образ
 - PostgreSQL и Redis не публикуют порты на хост, `web` опубликован только на `127.0.0.1` (Docker открывает порты в обход фаервола)
 - приложение в контейнере работает от непривилегированного пользователя `app`
+- на сервере `.env` собирается при каждом деплое из секрета GitHub `ENV_FILE` с правами `600` и вручную не правится (см. [CI/CD](#ci-cd))
 
 В продакшене секреты обычно хранят вне сервера (секреты CI, менеджер секретов) и передают в контейнер файлами, например через `secrets` в Docker Compose.
+
+<div id="деплой"></div>
+
+## 🚀 Деплой на сервер
+
+Проект развёрнут на VPS (Ubuntu 26.04, 2 ядра, 2 ГБ памяти) и доступен по IP: Swagger — `http://<IP-сервера>/api/docs/`, админка — `http://<IP-сервера>/admin/`.
+
+```text
+Интернет ──► UFW (22, 80, 443) ──► Nginx на хосте :80
+                                    ├── /static/ ──► /opt/sp-lms/staticfiles
+                                    ├── /media/  ──► /opt/sp-lms/media
+                                    └── /        ──► 127.0.0.1:8000 ──► web (Gunicorn, 3 воркера)
+                                                                         ├── db (PostgreSQL)
+                                                                         ├── redis
+                                                                         ├── celery
+                                                                         └── celery-beat
+```
+
+- Nginx стоит на хосте и раздаёт статику и медиа напрямую, остальное проксирует в Gunicorn. На одном сервере так можно держать несколько проектов, каждый со своим конфигом в `sites-available`.
+- Приложение запускается тем же `docker-compose.yml`, что и локально, с дополнением `docker-compose.prod.yml`:
+
+| Что меняет `docker-compose.prod.yml` | Зачем |
+|--------------------------------------|-------|
+| `image: ghcr.io/matt-motik/sp-lms:latest` | Образ собирает GitHub Actions, сервер его только скачивает |
+| `web`: Gunicorn вместо `runserver`, 3 воркера | Формула `2 × CPU + 1` дала бы 5, но на 2 ГБ рядом работают PostgreSQL, Redis и Celery |
+| `migrate`: после миграций `collectstatic` | Статика собирается при каждом деплое в `/opt/sp-lms/staticfiles` |
+| `staticfiles` и `media` — папки на хосте | Nginx раздаёт их без участия Django |
+| `celery`: `--concurrency 2` | По умолчанию Celery запускает по процессу на каждое ядро |
+| Лимиты памяти: `db` 512m, `web` 512m, `celery` 384m, `celery-beat` 128m, `redis` 128m (`--maxmemory 64mb`) | Один сервис не может занять всю память сервера |
+
+Автоперезапуск: Docker и Nginx включены в автозагрузку (`systemctl is-enabled`), у контейнеров `restart: unless-stopped`. После перезагрузки сервера или падения процесса всё поднимается само.
+
+<div id="подготовка-сервера"></div>
+
+### 🖥️ Подготовка сервера
+
+Нужен сервер с Ubuntu, пользователь с `sudo` и вход по SSH-ключу. Ниже пользователь — `matt`, проект — `/opt/sp-lms`.
+
+**1. SSH и фаервол.** Вход только по ключу, открыты только SSH, HTTP и HTTPS:
+
+```bash
+ssh-copy-id <пользователь>@<IP-сервера>               # локально: свой ключ на сервер
+```
+
+На сервере в `/etc/ssh/sshd_config` (или файле в `/etc/ssh/sshd_config.d/`) выставить `PasswordAuthentication no`, затем:
+
+```bash
+sudo systemctl reload ssh
+sudo apt update && sudo apt upgrade -y
+sudo ufw allow 22/tcp
+sudo ufw allow 80/tcp
+sudo ufw allow 443/tcp
+sudo ufw enable
+sudo ufw status verbose                                # deny (incoming), открыты 22, 80, 443
+```
+
+PostgreSQL, Redis и Gunicorn наружу не публикуются: `web` слушает только `127.0.0.1:8000`, это важно, потому что Docker открывает опубликованные порты в обход UFW.
+
+**2. Docker, Compose и Nginx:**
+
+```bash
+sudo apt install -y docker.io docker-compose-v2 docker-buildx nginx
+sudo usermod -aG docker matt                           # docker без sudo, нужен и для деплоя из CI
+```
+
+Перезайти по SSH, чтобы группа применилась, и проверить:
+
+```bash
+docker compose version && systemctl is-enabled docker nginx
+```
+
+**3. Каталог проекта:**
+
+```bash
+sudo mkdir /opt/sp-lms && sudo chown matt:matt /opt/sp-lms
+git clone https://github.com/matt-motik/sp-lms.git /opt/sp-lms
+mkdir /opt/sp-lms/staticfiles /opt/sp-lms/media
+```
+
+Папки `staticfiles` и `media` создаются заранее от `matt` (uid 1000, как у пользователя `app` в образе). Иначе Docker создаст их от root и контейнер не сможет в них писать. Каталог не в `/home/matt`, потому что Nginx (`www-data`) не может читать домашнюю папку.
+
+**4. Nginx.** Конфиг лежит в репозитории: [`deploy/nginx/sp-lms.conf`](deploy/nginx/sp-lms.conf).
+
+```bash
+sudo cp /opt/sp-lms/deploy/nginx/sp-lms.conf /etc/nginx/sites-available/sp-lms
+sudo ln -s /etc/nginx/sites-available/sp-lms /etc/nginx/sites-enabled/sp-lms
+sudo rm /etc/nginx/sites-enabled/default
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Конфиг копируется, а не ссылается на файл в репозитории: если деплой переключит каталог на коммит без этого файла, Nginx не перестанет запускаться. До первого деплоя `http://<IP-сервера>/` отвечает `502 Bad Gateway`: Nginx работает, а Gunicorn ещё не запущен.
+
+**5. Ключ для CI.** Отдельная пара ключей только для GitHub Actions, создаётся локально:
+
+```bash
+ssh-keygen -t ed25519 -C "github-actions-sp-lms" -f ~/.ssh/sp_lms_deploy -N ""
+ssh-copy-id -i ~/.ssh/sp_lms_deploy.pub matt@<IP-сервера>
+ssh -i ~/.ssh/sp_lms_deploy -o IdentitiesOnly=yes matt@<IP-сервера> 'echo ok'
+```
+
+Приватная часть (`cat ~/.ssh/sp_lms_deploy`, целиком со строками `BEGIN` и `END`) кладётся в секрет `SSH_PRIVATE_KEY`.
+
+**6. Секреты GitHub.** Settings → Secrets and variables → Actions → **New repository secret**:
+
+| Секрет | Значение |
+|--------|----------|
+| `SSH_HOST` | IP сервера |
+| `SSH_USER` | `matt` |
+| `SSH_PRIVATE_KEY` | приватный ключ из пункта 5 |
+| `ENV_FILE` | содержимое прод-`.env` целиком |
+
+`ENV_FILE` заполняется по [`.env.template`](.env.template) с отличиями для сервера:
+
+```text
+SECRET_KEY=<новый ключ>
+DEBUG=False
+ALLOWED_HOSTS=<IP-сервера>
+CSRF_TRUSTED_ORIGINS=http://<IP-сервера>
+DB_PASSWORD=<новый пароль>
+STRIPE_SUCCESS_URL=http://<IP-сервера>/payments/success/
+STRIPE_CANCEL_URL=http://<IP-сервера>/payments/cancel/
+```
+
+Остальные переменные — как в шаблоне (`DB_HOST=db`, Redis по имени сервиса `redis`). Сгенерировать ключ и пароль:
+
+```bash
+uv run python -c "from django.core.management.utils import get_random_secret_key as g; print(g())"
+openssl rand -hex 24
+```
+
+`DB_PASSWORD` задаётся один раз: PostgreSQL создаёт пользователя при первом запуске, пока том пустой. Если потом поменять пароль в секрете, приложение перестанет подключаться к базе.
+
+**7. Первый деплой.** Actions → **CI/CD** → **Run workflow** → ветка → **Run workflow**. После успешного запуска проверить:
+
+```bash
+curl -I http://<IP-сервера>/api/docs/                          # 200
+curl -I http://<IP-сервера>/static/admin/css/base.css         # 200, text/css
+```
+
+<div id="ci-cd"></div>
+
+### 🔄 CI/CD на GitHub Actions
+
+Workflow: [`.github/workflows/ci.yml`](.github/workflows/ci.yml). Каждый этап запускается, только если предыдущий прошёл:
+
+| Этап | Что делает |
+|------|------------|
+| `lint` | `ruff check`, `ruff format --check`, `mypy`. Идёт первым: секунды и ничего не поднимает, ошибки оформления видны сразу |
+| `test` | Поднимает PostgreSQL 18, проверяет, что миграции не забыты (`makemigrations --check`), запускает тесты. 85 из 87 тестов работают с базой, моками подменены только Stripe и задачи Celery, поэтому Redis не нужен |
+| `build` | Собирает Docker-образ. При релизе публикует его в `ghcr.io/matt-motik/sp-lms` с тегами `latest` и SHA коммита |
+| `deploy` | По SSH на сервере: переключает `/opt/sp-lms` на коммит, собирает `.env` из `ENV_FILE`, скачивает образ, перезапускает сервисы, удаляет старые образы |
+
+| Событие | lint | test | build | публикация образа | deploy |
+|---------|:----:|:----:|:-----:|:-----------------:|:------:|
+| push в любую ветку, PR в `develop` и `main` | ✅ | ✅ | ✅ | — | — |
+| push в `main` (мерж PR) | ✅ | ✅ | ✅ | ✅ | ✅ |
+| ручной запуск (**Run workflow**) | ✅ | ✅ | ✅ | ✅ | ✅ |
+
+- Автоматический деплой — только из `main`: сервер один, деплой из `develop` перезаписывал бы прод.
+- Ручной запуск нужен, чтобы проверить деплой из своей ветки до PR. Кнопка **Run workflow** видна, только когда workflow есть в ветке по умолчанию.
+- Деплои не идут параллельно (`concurrency`), следующий ждёт окончания предыдущего.
+- Для входа в GHCR используется встроенный `GITHUB_TOKEN`, отдельный секрет не нужен. На сервере после `pull` выполняется `docker logout`.
+- Миграции применяются сервисом `migrate` при каждом деплое. Фикстуры при деплое не загружаются, данные в базе не перезаписываются.
+
+<div id="обслуживание"></div>
+
+### 🛠️ Обслуживание сервера
+
+На сервере в `/opt/sp-lms` удобно один раз указать оба compose-файла, тогда команды короче:
+
+```bash
+cd /opt/sp-lms
+export COMPOSE_FILE=docker-compose.yml:docker-compose.prod.yml
+```
+
+```bash
+docker compose ps -a                                   # состояние сервисов
+docker compose logs -f web celery celery-beat          # логи
+docker stats --no-stream                               # память по контейнерам
+docker compose restart web                             # перезапуск одного сервиса
+docker compose exec web python manage.py createsuperuser
+docker compose exec db pg_dump -U sp_lms sp_lms > backup.sql  # бэкап базы
+```
+
+Если изменился `deploy/nginx/sp-lms.conf`, после деплоя конфиг копируется заново:
+
+```bash
+sudo cp /opt/sp-lms/deploy/nginx/sp-lms.conf /etc/nginx/sites-available/sp-lms
+sudo nginx -t && sudo systemctl reload nginx
+```
+
+Полностью убрать проект с сервера (порты 80 и 443 освобождаются, Docker и Nginx остаются):
+
+```bash
+docker compose down -v --rmi all                       # контейнеры, тома с базой и образы
+sudo rm /etc/nginx/sites-enabled/sp-lms /etc/nginx/sites-available/sp-lms
+sudo systemctl reload nginx
+```
 
 <div id="использование"></div>
 
@@ -394,6 +605,9 @@ sp-lms/
 │   ├── tests.py
 │   ├── urls.py
 │   └── wsgi.py
+├── deploy/
+│   └── nginx/
+│       └── sp-lms.conf
 ├── docs/
 │   ├── api/
 │   └── postman/
@@ -443,6 +657,7 @@ sp-lms/
 │   ├── urls.py
 │   └── views.py
 ├── coverage.txt
+├── docker-compose.prod.yml
 ├── docker-compose.yml
 ├── Dockerfile
 ├── manage.py
@@ -747,6 +962,11 @@ uv run pre-commit run --all-files
 - [x] Тесты задач Celery и расписания
 - [x] Dockerfile и `.dockerignore`
 - [x] Docker Compose: web, PostgreSQL, Redis, Celery worker и celery-beat
+- [x] Gunicorn, `STATIC_ROOT`, настройки для работы за Nginx
+- [x] `.env.template` вместо `.env.example`
+- [x] `docker-compose.prod.yml` с лимитами памяти и конфиг Nginx
+- [x] Настройка сервера: SSH по ключу, UFW, Docker, Nginx
+- [x] GitHub Actions: линт, тесты, сборка образа и деплой на сервер
 
 <div id="команда-проекта"></div>
 

@@ -1,9 +1,10 @@
 # Секреты и локальные данные не должны попасть в образ
 .env
 .env.*
-!.env.example
+!.env.template
 db.sqlite3
 media/
+staticfiles/
 
 # Окружение и кэши
 .venv/
