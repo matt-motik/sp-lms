@@ -39,7 +39,7 @@
 - **Блокировка неактивных пользователей**: периодическая задача celery-beat блокирует тех, кто не заходил больше месяца (`users/tasks.py`)
 - **Админ-панель** для курсов, уроков, подписок, пользователей и платежей
 - **Docker Compose**: web, PostgreSQL, Redis, Celery worker и celery-beat запускаются одной командой
-- **Деплой на сервер**: Nginx на хосте, Gunicorn и остальные сервисы в Docker, лимиты памяти, автоперезапуск
+- **Деплой на сервер**: все сервисы в Docker, Nginx в контейнере за общим Traefik, лимиты памяти, автоперезапуск
 - **CI/CD на GitHub Actions**: линт → тесты → сборка образа → деплой по SSH, секреты в GitHub Secrets
 
 ## 📋 Содержание
@@ -240,20 +240,24 @@ cp .env.template .env
 
 ## 🚀 Деплой на сервер
 
-Проект развёрнут на VPS (Ubuntu 26.04, 2 ядра, 2 ГБ памяти) и доступен по IP: Swagger — `http://<IP-сервера>/api/docs/`, админка — `http://<IP-сервера>/admin/`.
+Проект развёрнут на VPS (Ubuntu 26.04, 2 ядра, 2 ГБ памяти) рядом с другими проектами: Swagger — http://sp-lms.153.51.160.144.sslip.io/api/docs/, админка — http://sp-lms.153.51.160.144.sslip.io/admin/.
 
 ```text
-Интернет ──► UFW (22, 80, 443) ──► Nginx на хосте :80
+Интернет ──► UFW (22, 80, 443) ──► Traefik :80 (vps-edge)
+                                    │  Host: sp-lms.<IP>.sslip.io
+                                    ▼
+                                   nginx (контейнер, сеть proxy)
                                     ├── /static/ ──► /opt/sp-lms/staticfiles
                                     ├── /media/  ──► /opt/sp-lms/media
-                                    └── /        ──► 127.0.0.1:8000 ──► web (Gunicorn, 3 воркера)
-                                                                         ├── db (PostgreSQL)
-                                                                         ├── redis
-                                                                         ├── celery
-                                                                         └── celery-beat
+                                    └── /        ──► web (Gunicorn, 3 воркера)
+                                                      ├── db (PostgreSQL)
+                                                      ├── redis
+                                                      ├── celery
+                                                      └── celery-beat
 ```
 
-- Nginx стоит на хосте и раздаёт статику и медиа напрямую, остальное проксирует в Gunicorn. На одном сервере так можно держать несколько проектов, каждый со своим конфигом в `sites-available`.
+- Порт 80 сервера занимает общий [Traefik](https://github.com/matt-motik/vps-edge): он принимает весь HTTP-трафик и по имени хоста отправляет запрос в нужный проект. Сам проект портов на хосте не открывает, его `nginx` подключён к сети Docker `proxy`.
+- Nginx в контейнере раздаёт статику и медиа из папок проекта на хосте, остальное проксирует в Gunicorn.
 - Приложение запускается тем же `docker-compose.yml`, что и локально, с дополнением `docker-compose.prod.yml`:
 
 | Что меняет `docker-compose.prod.yml` | Зачем |
@@ -262,10 +266,12 @@ cp .env.template .env
 | `web`: Gunicorn вместо `runserver`, 3 воркера | Формула `2 × CPU + 1` дала бы 5, но на 2 ГБ рядом работают PostgreSQL, Redis и Celery |
 | `migrate`: после миграций `collectstatic` | Статика собирается при каждом деплое в `/opt/sp-lms/staticfiles` |
 | `staticfiles` и `media` — папки на хосте | Nginx раздаёт их без участия Django |
+| `nginx`: контейнер с [`deploy/nginx/default.conf`](deploy/nginx/default.conf), сеть `proxy`, лейблы Traefik | Маршрут `Host(APP_HOST)` в Traefik; порт на хосте не публикуется |
+| `web`: `ports: !reset []` | Порт `127.0.0.1:8000` нужен только для локального запуска |
 | `celery`: `--concurrency 2` | По умолчанию Celery запускает по процессу на каждое ядро |
 | Лимиты памяти: `db` 512m, `web` 512m, `celery` 384m, `celery-beat` 128m, `redis` 128m (`--maxmemory 64mb`) | Один сервис не может занять всю память сервера |
 
-Автоперезапуск: Docker и Nginx включены в автозагрузку (`systemctl is-enabled`), у контейнеров `restart: unless-stopped`. После перезагрузки сервера или падения процесса всё поднимается само.
+Автоперезапуск: Docker включён в автозагрузку (`systemctl is-enabled`), у контейнеров `restart: unless-stopped`. После перезагрузки сервера или падения процесса всё поднимается само.
 
 <div id="подготовка-сервера"></div>
 
@@ -291,19 +297,19 @@ sudo ufw enable
 sudo ufw status verbose                                # deny (incoming), открыты 22, 80, 443
 ```
 
-PostgreSQL, Redis и Gunicorn наружу не публикуются: `web` слушает только `127.0.0.1:8000`, это важно, потому что Docker открывает опубликованные порты в обход UFW.
+PostgreSQL, Redis и Gunicorn наружу не публикуются, порт 80 публикует только Traefik. Это важно, потому что Docker открывает опубликованные порты в обход UFW.
 
-**2. Docker, Compose и Nginx:**
+**2. Docker и Compose:**
 
 ```bash
-sudo apt install -y docker.io docker-compose-v2 docker-buildx nginx
+sudo apt install -y docker.io docker-compose-v2 docker-buildx
 sudo usermod -aG docker matt                           # docker без sudo, нужен и для деплоя из CI
 ```
 
 Перезайти по SSH, чтобы группа применилась, и проверить:
 
 ```bash
-docker compose version && systemctl is-enabled docker nginx
+docker compose version && systemctl is-enabled docker
 ```
 
 **3. Каталог проекта:**
@@ -314,18 +320,9 @@ git clone https://github.com/matt-motik/sp-lms.git /opt/sp-lms
 mkdir /opt/sp-lms/staticfiles /opt/sp-lms/media
 ```
 
-Папки `staticfiles` и `media` создаются заранее от `matt` (uid 1000, как у пользователя `app` в образе). Иначе Docker создаст их от root и контейнер не сможет в них писать. Каталог не в `/home/matt`, потому что Nginx (`www-data`) не может читать домашнюю папку.
+Папки `staticfiles` и `media` создаются заранее от `matt` (uid 1000, как у пользователя `app` в образе). Иначе Docker создаст их от root и контейнер не сможет в них писать.
 
-**4. Nginx.** Конфиг лежит в репозитории: [`deploy/nginx/sp-lms.conf`](deploy/nginx/sp-lms.conf).
-
-```bash
-sudo cp /opt/sp-lms/deploy/nginx/sp-lms.conf /etc/nginx/sites-available/sp-lms
-sudo ln -s /etc/nginx/sites-available/sp-lms /etc/nginx/sites-enabled/sp-lms
-sudo rm /etc/nginx/sites-enabled/default
-sudo nginx -t && sudo systemctl reload nginx
-```
-
-Конфиг копируется, а не ссылается на файл в репозитории: если деплой переключит каталог на коммит без этого файла, Nginx не перестанет запускаться. До первого деплоя `http://<IP-сервера>/` отвечает `502 Bad Gateway`: Nginx работает, а Gunicorn ещё не запущен.
+**4. Traefik.** Входная точка сервера ставится один раз на все проекты, инструкция — в репозитории [vps-edge](https://github.com/matt-motik/vps-edge). Он создаёт сеть `proxy`, поэтому запускается до первого деплоя проекта.
 
 **5. Ключ для CI.** Отдельная пара ключей только для GitHub Actions, создаётся локально:
 
@@ -351,11 +348,12 @@ ssh -i ~/.ssh/sp_lms_deploy -o IdentitiesOnly=yes matt@<IP-сервера> 'echo
 ```text
 SECRET_KEY=<новый ключ>
 DEBUG=False
-ALLOWED_HOSTS=<IP-сервера>
-CSRF_TRUSTED_ORIGINS=http://<IP-сервера>
+ALLOWED_HOSTS=sp-lms.<IP-сервера>.sslip.io
+CSRF_TRUSTED_ORIGINS=http://sp-lms.<IP-сервера>.sslip.io
+APP_HOST=sp-lms.<IP-сервера>.sslip.io
 DB_PASSWORD=<новый пароль>
-STRIPE_SUCCESS_URL=http://<IP-сервера>/payments/success/
-STRIPE_CANCEL_URL=http://<IP-сервера>/payments/cancel/
+STRIPE_SUCCESS_URL=http://sp-lms.<IP-сервера>.sslip.io/payments/success/
+STRIPE_CANCEL_URL=http://sp-lms.<IP-сервера>.sslip.io/payments/cancel/
 ```
 
 Остальные переменные — как в шаблоне (`DB_HOST=db`, Redis по имени сервиса `redis`). Сгенерировать ключ и пароль:
@@ -370,8 +368,8 @@ openssl rand -hex 24
 **7. Первый деплой.** Actions → **CI/CD** → **Run workflow** → ветка → **Run workflow**. После успешного запуска проверить:
 
 ```bash
-curl -I http://<IP-сервера>/api/docs/                          # 200
-curl -I http://<IP-сервера>/static/admin/css/base.css         # 200, text/css
+curl -I http://sp-lms.<IP-сервера>.sslip.io/api/docs/                   # 200
+curl -I http://sp-lms.<IP-сервера>.sslip.io/static/admin/css/base.css  # 200, text/css
 ```
 
 <div id="ci-cd"></div>
@@ -419,19 +417,10 @@ docker compose exec web python manage.py createsuperuser
 docker compose exec db pg_dump -U sp_lms sp_lms > backup.sql  # бэкап базы
 ```
 
-Если изменился `deploy/nginx/sp-lms.conf`, после деплоя конфиг копируется заново:
-
-```bash
-sudo cp /opt/sp-lms/deploy/nginx/sp-lms.conf /etc/nginx/sites-available/sp-lms
-sudo nginx -t && sudo systemctl reload nginx
-```
-
-Полностью убрать проект с сервера (порты 80 и 443 освобождаются, Docker и Nginx остаются):
+Полностью убрать проект с сервера (Traefik и другие проекты продолжают работать):
 
 ```bash
 docker compose down -v --rmi all                       # контейнеры, тома с базой и образы
-sudo rm /etc/nginx/sites-enabled/sp-lms /etc/nginx/sites-available/sp-lms
-sudo systemctl reload nginx
 ```
 
 <div id="использование"></div>
@@ -607,7 +596,7 @@ sp-lms/
 │   └── wsgi.py
 ├── deploy/
 │   └── nginx/
-│       └── sp-lms.conf
+│       └── default.conf
 ├── docs/
 │   ├── api/
 │   └── postman/
@@ -967,6 +956,7 @@ uv run pre-commit run --all-files
 - [x] `docker-compose.prod.yml` с лимитами памяти и конфиг Nginx
 - [x] Настройка сервера: SSH по ключу, UFW, Docker, Nginx
 - [x] GitHub Actions: линт, тесты, сборка образа и деплой на сервер
+- [x] Nginx в контейнере за общим Traefik (vps-edge), домен через sslip.io
 
 <div id="команда-проекта"></div>
 
